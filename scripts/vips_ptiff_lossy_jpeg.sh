@@ -2,7 +2,7 @@
 set -euo pipefail
 
 TOOL="vips"
-DESCRIPTION="Convert an image to a lossy pyramidal TIFF (JPEG) using vips."
+DESCRIPTION="Convert an image to a lossy pyramidal TIFF (JPEG Q90) using vips."
 ALLOWED_EXTS="tiff tif ptif"
 
 run_conversion() {
