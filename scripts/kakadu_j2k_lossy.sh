@@ -10,7 +10,7 @@ run_conversion() {
     local input="$1" output="$2"
     local quiet="-quiet"
     if [ "$VERBOSE" -eq 1 ]; then quiet=""; fi
-    kdu_compress -i "$input" -o "$output" Clayers=1 Clevels=6 Cprecincts="{256,256}" Corder=RPCL Cblk="{64,64}" ORGgen_plt=yes ORGplt_parts=R ORGtparts=R ORGgen_tlm=8 Cuse_sop=yes -rate 3.0 $quiet
+    kdu_compress -i "$input" -o "$output" Clayers=1 Clevels=6 Cprecincts="{256,256}" Corder=RPCL Cblk="{64,64}" ORGgen_plt=yes ORGplt_parts=R ORGtparts=R ORGgen_tlm=8 Cuse_sop=yes -rate 2.5 $quiet
 }
 
 # Locate the sibling helper independent of CWD (and symlink-safe).
