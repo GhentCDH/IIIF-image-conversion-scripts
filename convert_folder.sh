@@ -38,6 +38,8 @@ VALIDATE=0
 DAEMON=0
 SLEEP_TIME=60
 VERBOSE=0
+TMP_DIR="/tmp"
+STAGE_LOCAL=0
 declare -a REQUIRE=()
 
 usage() {
@@ -73,6 +75,12 @@ Processing:
   --validate            Validate produced .jp2/.jph outputs with validate_j2k.sh.
   --require <name...>   Only process a folder if it contains one of these
                         filenames (consumes following non-option arguments).
+  --stage-local         Encode to a local temp in --tmp-dir, then copy the finished
+                        file to the destination. Faster when the output is on a
+                        network share (SMB/CIFS); needs local scratch space
+                        (~ parallel x largest output).
+  --tmp-dir <dir>       Scratch directory for --stage-local and Kakadu --prepare
+                        staging. Default: $TMP_DIR
 
 Daemon:
   -d, --daemon          Loop forever, re-scanning each cycle.
@@ -108,6 +116,8 @@ parse_args() {
             --validate)     VALIDATE=1; shift;;
             -d|--daemon)    DAEMON=1; shift;;
             --sleep-time)   SLEEP_TIME="${2:?--sleep-time needs a value}"; shift 2;;
+            --stage-local)  STAGE_LOCAL=1; shift;;
+            --tmp-dir)      TMP_DIR="${2:?--tmp-dir needs a value}"; shift 2;;
             -v|--verbose)   VERBOSE=1; shift;;
             -l|--list-profiles) list_profiles; exit 0;;
             -h|--help)      usage; exit 0;;
@@ -240,14 +250,51 @@ convert_one() {
     local rec="$1"
     local src="${rec%%$'\t'*}"
     local out="${rec#*$'\t'}"
-    local log_file="$JOBLOG_DIR/$(basename "$out").log"
+    local dir base ext log_file
+    dir="$(dirname "$out")"
+    base="$(basename "$out")"
+    ext="${base##*.}"
+    log_file="$JOBLOG_DIR/$base.log"
+
+    # The final file is only ever created by an atomic rename (mv) at the very end,
+    # so a failed or killed job never leaves a partial $out. The encoder writes to a
+    # temp that keeps the correct extension (kdu/grk pick jp2/jph from it).
+    #
+    #   publish_tmp — dest-side temp, SAME filesystem as $out (so mv is atomic).
+    #   local_tmp   — with --stage-local, a local temp in $TMP_DIR the encoder writes
+    #                 to; on success it is copied to publish_tmp (one sequential
+    #                 write to the destination) and then renamed into place.
+    # NOT local: the EXIT trap below runs after this function returns, so these
+    # must still be in scope for cleanup (the worker is its own bash -c process,
+    # so plain globals don't clash between jobs).
+    local work
+    publish_tmp=""; local_tmp=""
+    if ! publish_tmp="$(mktemp -p "$dir" --suffix=".$ext" ".${base%.*}.XXXXXX" 2>/dev/null)"; then
+        { echo "[FAIL]  $out (could not create temp in $dir)"; } >"$log_file" 2>&1
+        printf '[%-4s] %s\n' "FAIL" "$out"
+        return 0
+    fi
+    if [ "$STAGE_LOCAL" = 1 ]; then
+        if ! local_tmp="$(mktemp -p "$TMP_DIR" --suffix=".$ext" "convert_folder.XXXXXX" 2>/dev/null)"; then
+            rm -f "$publish_tmp"
+            { echo "[FAIL]  $out (could not create temp in $TMP_DIR)"; } >"$log_file" 2>&1
+            printf '[%-4s] %s\n' "FAIL" "$out"
+            return 0
+        fi
+        work="$local_tmp"
+    else
+        work="$publish_tmp"
+    fi
+    # Worker is its own bash -c, so this fires per job and cleans any leftover temp
+    # (on success publish_tmp has already been renamed away; rm -f is then a no-op).
+    trap 'rm -f "$publish_tmp" ${local_tmp:+"$local_tmp"}' EXIT
 
     local -a cmd=()
     local tok
     set -f   # the command may contain glob-like tokens (e.g. [256,256])
     for tok in $PROFILE_COMMAND; do
         tok="${tok//\{in\}/$src}"
-        tok="${tok//\{out\}/$out}"
+        tok="${tok//\{out\}/$work}"
         cmd+=("$tok")
     done
     set +f
@@ -255,12 +302,12 @@ convert_one() {
     local status
     {
         echo "[START] $src -> $out"
-        if "${cmd[@]}"; then
+        if "${cmd[@]}" \
+           && { [ "$STAGE_LOCAL" != 1 ] || cp "$work" "$publish_tmp"; } \
+           && mv -f "$publish_tmp" "$out"; then
             echo "[OK]    $out"; status=OK
         else
             echo "[FAIL]  $out (exit $?)"; status=FAIL
-            # Drop a partial/garbage output so it isn't mistaken for success.
-            [ -f "$out" ] && rm -f "$out"
         fi
     } >"$log_file" 2>&1
     # Live progress line (stdout is inherited through xargs, then prefixed with a
@@ -358,10 +405,13 @@ process_manifest() {
         mkdir -p "$(dirname "$target")"
         if [ "$action" = "COPY" ]; then
             log "  [COPY]    $src -> $target"
-            # Plain cp (not -p): the target gets a fresh mtime so it reads as
-            # "newer than source" and is skipped on the next run until the
-            # source changes — same incremental behaviour as the images.
-            cp "$src" "$target"
+            # Atomic publish: copy to a hidden dest-side temp, then rename, so a
+            # reader never sees a half-written file. Plain cp (not -p) gives the
+            # target a fresh mtime, so it reads as "newer than source" and is
+            # skipped on the next run until the source changes.
+            local ctmp
+            ctmp="$(mktemp -p "$(dirname "$target")" ".$(basename "$target").XXXXXX")"
+            cp "$src" "$ctmp" && mv -f "$ctmp" "$target"
         else
             printf '%s\t%s\0' "$src" "$target" >> "$img_manifest"
             n_images=$((n_images+1))
@@ -374,7 +424,7 @@ process_manifest() {
     fi
 
     JOBLOG_DIR="$(mktemp -d)"
-    export PROFILE_COMMAND JOBLOG_DIR
+    export PROFILE_COMMAND JOBLOG_DIR STAGE_LOCAL TMP_DIR
     export -f convert_one
 
     log "# Converting $n_images image(s) (parallelism: $PARALLEL) ..."
@@ -461,6 +511,12 @@ main() {
     PARALLEL=$(( PARALLEL < 1 ? 1 : PARALLEL ))
     SAFE_TIME=$(( SAFE_TIME < 0 ? 0 : SAFE_TIME ))
 
+    # Scratch directory for --stage-local and Kakadu --prepare staging.
+    mkdir -p "$TMP_DIR" 2>/dev/null || die "cannot create --tmp-dir: $TMP_DIR"
+    [ -w "$TMP_DIR" ] || die "--tmp-dir not writable: $TMP_DIR"
+    TMP_DIR="$(cd "$TMP_DIR" && pwd)"
+    export TMPDIR="$TMP_DIR"     # so common.sh's --prepare mktemp lands here too
+
     resolve_profile "$PROFILE"
     build_sets
 
@@ -474,6 +530,8 @@ main() {
     log "# Input        : $INPUT_DIR"
     log "# Output       : $OUTPUT_DIR"
     dbg "# Command      : $PROFILE_COMMAND"
+    dbg "# Tmp dir       : $TMP_DIR"
+    [ "$STAGE_LOCAL" -eq 1 ] && log "# Staging locally in $TMP_DIR, then publishing to output"
     [ "$DAEMON" -eq 1 ] && log "# Daemon mode (sleep ${SLEEP_TIME}s)"
 
     while true; do

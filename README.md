@@ -91,6 +91,8 @@ non-empty target exists and is newer than the source — unless `--force`.
 | `-S, --simulate` | Scan only; print the planned actions, change nothing. |
 | `--validate` | Validate produced `.jp2`/`.jph` outputs with `validate_j2k.sh`. |
 | `--require <name…>` | Only process a folder if it contains one of these filenames. |
+| `--stage-local` | Encode to a local temp in `--tmp-dir`, then copy the finished file to the destination. Faster when the output is on a network share (SMB/CIFS); needs local scratch space. |
+| `--tmp-dir <dir>` | Scratch dir for `--stage-local` and Kakadu `--prepare` staging. Default `/tmp`. |
 | `-d, --daemon` | Loop forever, re-scanning each cycle. |
 | `--sleep-time <sec>` | Seconds between daemon cycles. Default `60`. |
 | `-v, --verbose` | More logging; echo each conversion's full output. |
@@ -109,7 +111,25 @@ Examples:
 # Watch a drop folder, copying alto XML and yaml alongside the images.
 ./convert_folder.sh --profile grok_j2k_lossless -i ./incoming -o ./iiif \
     --copy xml,yaml -d --sleep-time 30
+
+# Output on an SMB share: encode locally, then stream the finished file across.
+./convert_folder.sh --profile kakadu_j2k_lossy -i /mnt/in -o /mnt/out \
+    --stage-local --tmp-dir /var/tmp/iiif -j 4
 ```
+
+### Output staging & atomicity
+
+- **Atomic publish (always on).** Each output is written to a hidden temp next to its
+  final path and `mv`'d into place only when complete, so a crash/kill never leaves a
+  partial file (which the change-tracking would otherwise treat as "already done"), and a
+  IIIF server watching the folder never sees a half-written file. Copies are atomic too.
+- **`--stage-local`.** Encoders write JPEG 2000 / TIFF non-sequentially, which is slow
+  over SMB/CIFS. With `--stage-local` the encode happens on a local temp and the finished
+  file is streamed to the destination in one sequential copy. Recommended when the output
+  directory is a network share.
+- **`--tmp-dir`.** Sets the scratch directory (default `/tmp`) used for `--stage-local`
+  **and** Kakadu's `--prepare` staging. Budget roughly `parallel × largest output` of free
+  space, plus the uncompressed TIFF that `--prepare` creates for Kakadu.
 
 ## Conversion profiles
 
@@ -271,3 +291,7 @@ pre-convert manually: `vips tiffsave input.tif uncompressed.tif --compression no
 ### [iipsrv 1.3 Changelog](https://iipimage.sourceforge.io/2025/05/iipsrv-1-3)
 
 - Low latency pass through mode: This new functionality allows encoded image tile data to be sent without the need for any encode-decode cycle when no modification of the image data is required. This provides a fast highly efficient path that allows iipsrv to function as a fully dynamic image server, yet with almost the speed and efficiency of static image tiles.
+
+### https://drive.google.com/file/d/1pB2eqlSlC4Ua5ZrEEEdJTbofl0wdDApg/view?usp%3Dsharing
+
+### https://image-processing.readthedocs.io/en/latest/introduction.html
