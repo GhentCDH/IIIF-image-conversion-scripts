@@ -1,0 +1,194 @@
+# Quality & compression considerations
+
+Working notes on choosing compression settings for the tiled pyramid TIFF / JPEG 2000
+derivatives served through the IIIF image server (iipsrv). Not yet acted on — captured
+here so the reasoning isn't lost.
+
+As of 2026-07, the `vips_ptiff_lossy_jpeg` profile uses
+JPEG **Q90**; everything below is about whether/how to refine that per material type.
+
+Rule of thumb throughout: **measure, don't guess** — encode a representative sample per
+material type, compare size + SSIM against a lossless master, and eyeball text/line edges.
+
+## 1. The key framing: source vs delivered image
+
+The tiled TIFF is a **server-side master**, not the final image. Historically iipsrv
+**decodes** a requested region and **re-encodes** it to the output format (JPEG/WebP). That
+double compression meant the master should be *higher* quality than delivery (hence Q90
+master, ~Q75 delivery) to avoid compounding artifacts.
+
+## 2. iipsrv 1.3 "low-latency pass-through" changes this
+
+iipsrv ≥ 1.3 (enabled by default, `CODEC_PASSTHROUGH=1`) ships a stored tile **as-is,
+byte-for-byte**, with no decode/re-encode, **when all of these hold**:
+
+- source is a **tiled pyramid TIFF** compressed with **JPEG or WebP** (not Zstandard);
+- the request hits an **existing tile exactly** (tile-aligned, native size — what pan/zoom
+  viewers do);
+- the **requested output format/compression matches the source** (WebP source ⇒ `.webp`
+  request; JPEG source ⇒ `.jpg` request);
+- the IIIF **size uses the width-only form `w,`** — verified 2026-07: iipsrv routes an
+  explicit `w,h` to the CVT (resize) handler and decode+re-encodes even a 1:1 full-res
+  tile, but `w,` goes to the JTL handler and passes through. So viewers/clients must emit
+  `w,` to benefit (the perf generator was fixed to do this).
+
+Resized/rotated/`full/…` requests, or a format mismatch, fall back to the old
+decode/re-encode path.
+
+**Consequence:** for the common tile case there is no re-encode, so **the source quality
+*is* the delivered quality**. The double-compression argument for keeping Q90 no longer
+applies to those requests — pick the source quality as the final quality you want to serve.
+
+## 3. JPEG quality
+
+- Under pass-through you can reasonably drop from Q90 toward **Q80–85** and accept that as
+  the delivered quality (this is where the common "Q75–85 is fine" advice applies).
+- **Chroma subsampling threshold (important):** libvips' default `subsample_mode=auto`
+  keeps full-resolution chroma (4:4:4) only at **Q ≥ 90**; below that it uses 4:2:0. Since
+  a passed-through tile is shown verbatim, baked-in 4:2:0 is permanent.
+- Best move: **decouple** quality from subsampling — e.g. **Q80–85 with
+  `--subsample-mode off`** — to shrink files while keeping full chroma where it matters.
+
+## 4. Chroma subsampling by material type
+
+4:2:0 discards colour resolution (keeps luma); invisible on smooth content, but causes
+colour fringing on sharp colour edges.
+
+| Material | 4:2:0 acceptable? | Setting |
+|---|---|---|
+| Photographs / natural images / paintings | Yes — negligible, saves ~15–25% | subsample **on** (4:2:0) |
+| Maps, plans, line art, coloured text/labels | No — fringing on thin lines/text | subsample **off** (4:4:4) |
+| Scanned text (RGB, any colour/ink/stamps) | No — fringing at edges | subsample **off** (4:4:4) |
+| Scanned text that is truly grayscale | Irrelevant (no chroma) | see §5 |
+
+Two coherent policies:
+- **One safe default:** `--subsample-mode off` for everything. Never degrades; only cost
+  is larger photo files. Good bias for reusable/pass-through masters if storage isn't tight.
+- **Per-type:** a photo profile (4:2:0) + a graphics/text/map profile (4:4:4), routed by
+  material type. Saves storage on photos at the cost of classification.
+
+## 5. Grayscale text scans: the bigger lever
+
+For neutral black-on-white document scans, the real win isn't the subsampling knob — it's
+**not storing them as RGB**. A grayscale (single-channel) encode drops ~2/3 of the data
+and removes the chroma question entirely. Pipelines often emit RGB even for gray docs;
+detect and keep those grayscale. (Bitonal/colour-annotated docs: keep RGB + 4:4:4.)
+
+## 6. WebP
+
+- WebP is more efficient than JPEG per unit quality; **WebP Q80–85 ≈ JPEG Q90** perceptually
+  at smaller size. The iipsrv docs' own example uses `--Q 75`.
+- **Pass-through removes WebP's decode-speed penalty** (~30% slower to decode than JPEG):
+  for tile-aligned WebP requests the tile isn't decoded at all. So WebP → smaller storage
+  **and** near-static serving. This makes WebP the most interesting option to test.
+- Suggested starting point for maps/text: **WebP Q80** (or `near_lossless` to be safe).
+- Caveats: `--subsample-mode` is JPEG-specific; for WebP use higher Q / `near_lossless` /
+  `smart_subsample` to protect colour edges. Clients must request `.webp` to trigger
+  pass-through (a `.jpg` request against a WebP source re-encodes: slow + lossy). Confirm
+  the iipsrv build actually supports WebP-compressed TIFF and `CODEC_PASSTHROUGH`.
+
+## 7. Lossless master vs pass-through speed (a real fork)
+
+- **Lossless Zstandard** tiled TIFF (`vips_ptiff_lossless`): no generational loss, safest
+  quality — but **cannot pass through** (a `.jpg`/`.webp` request always re-encodes), so
+  slower to serve and larger to store.
+- **Lossy JPEG/WebP** tiled TIFF: enables pass-through (near-static serving) but the lossy
+  source quality is what's delivered.
+
+Choose per goal: archival-grade fidelity ⇒ lossless master; fastest dynamic serving ⇒
+lossy JPEG/WebP master with a carefully chosen quality (§3/§6).
+
+## 8. How to decide with data
+
+- **Quality:** encode a sample per material type at candidate settings; compute SSIM/PSNR
+  vs the lossless master (vips/ImageMagick); pick the lowest quality staying above ~0.98–
+  0.99 SSIM; eyeball text/line edges.
+- **Size:** compare output bytes.
+- **Serve speed / pass-through:** use the perf tooling (`test/PERFORMANCE_TESTS.md`).
+  Requests are already tile-aligned; generate with `--iiif-format webp` to benchmark WebP
+  pass-through, and compare against JPEG and JP2. (JP2 can never pass through.)
+
+## 9. Measured findings (2026-07)
+
+Rate–distortion measured with `test/quality_eval.sh` (luma SSIM, 8×8 window) on a
+**detailed 1024×1024 crop of a map** (`Audenarde(1852).tif`). One crop / one image /
+one material type — indicative, not the last word; re-run per material type.
+
+| setting | bpp | SSIM | notes |
+|---|--:|--:|---|
+| webp Q75 | 0.47 | 0.922 | |
+| webp Q80 | 0.62 | 0.931 | |
+| webp Q85 | 0.93 | 0.947 | ≈ jp2 rate 1.0 quality, ≈ same size |
+| webp Q90 | 1.50 | 0.963 | ≈ jp2 rate 2.0 quality at ~25% fewer bits |
+| webp Q95 | 2.64 | 0.980 | size ~doubles vs Q90 for +0.017 SSIM |
+| jpeg Q90 4:4:4 | 2.67 | 0.963 | same quality as webp Q90 but **1.8× the size** |
+| jp2 rate 1.0 | 1.00 | 0.947 | |
+| jp2 rate 1.5 | 1.48 | 0.954 | |
+| jp2 rate 2.0 | 1.99 | 0.962 | |
+| jp2 rate 2.5 | 2.48 | 0.969 | |
+| jp2 rate 3.0 | 2.95 | 0.979 | |
+
+Conclusions:
+- **At matched quality, WebP ≈ JP2** (WebP marginally better, ~10–25% fewer bits), and
+  **both beat JPEG ~1.8×**. The "WebP is half the size of our JP2" observation is a
+  *quality-point* difference, not a 2× efficiency win: WebP Q85 (SSIM 0.947) simply targets
+  lower quality than JP2 rate 3.0 (SSIM 0.979); JP2 dialed to rate 1.0 matches WebP Q85 in
+  both size and quality.
+- The **JPEG-Q90 tiled TIFF is the outlier** — biggest file *and* lower quality than JP2.
+- **WebP's real edge is pass-through** (§2), not raw compression: at equal quality it's about
+  the same size as JP2 but serves without a decode cycle.
+
+### JPH region decode = OpenJPEG bug (confirmed 2026-07)
+
+Reproduced locally with `opj_decompress` (the codec iipimage uses): **region/area decode of
+`.jph` returns blank** (`stddev 0`) for both Kakadu- and Grok-produced files, at full res and
+reduced, while full-image decode and JP2 region decode work. `kdu_expand`/`grk_decompress`
+region-decode the same `.jph` fine. So the server's blank JPH tiles are an **OpenJPEG HTJ2K
+region-decode bug**, not the files. Don't serve JPH via OpenJPEG-based iipsrv until fixed.
+
+### Grok lossy JP2: irreversible (`-I`) path is broken (grok 20.3.6)
+
+Investigated 2026-07 when Grok appeared to need ~2.4× Kakadu's bitrate for equal quality.
+Root cause: **Grok's irreversible (`-I`, 9-7 + ICT) lossy path has a hard PSNR ceiling of
+~36.5 dB regardless of bitrate** (verified up to 11 bpp, even `-q 0`); all three decoders
+(grk/opj/kdu) agree, so it's an encode bug (likely quantization-step). Grok *lossless*
+(reversible) roundtrips perfectly, and Grok's *reversible + rate-cap* lossy path works but
+is inherently much less efficient than 9-7. Net effect on a detailed map crop:
+
+| encoder | bpp | SSIM | PSNR |
+|---|--:|--:|--:|
+| kakadu -rate 2.5 | 2.5 | 0.969 | 42.8 |
+| grok -r 9.6 (reversible, = 2.5 bpp) | 2.5 | 0.944 | 40.1 |
+| grok -r 4 (reversible) | 6.0 | 0.970 | 42.9 |
+| grok -r ... -I (any bitrate) | — | ≤0.986 | **capped ~36.5** |
+
+**Consequence:** on this build there is no Grok setting that matches Kakadu's lossy quality
+at a reasonable size — the efficient path is broken, the working path needs ~2.4× the bits.
+**Use Kakadu for lossy JP2; use Grok only for lossless JP2** (where it's perfect). Revisit
+if a newer Grok/OpenJPEG fixes the irreversible quantization. The `grok_j2k_lossy` profile
+(which uses `-I`) should be treated as unreliable until then. See `test/quality_eval.sh
+--grok` to re-check.
+
+### Recommended settings for a research / cultural-heritage delivery server (not an archive)
+
+- **JP2: rate ~2.0–2.5 is plenty.** Dropping rate 3.0 → 2.5 loses ~0.01 SSIM (0.979 → 0.969,
+  both well into "visually good") for ~16% smaller files — imperceptible in normal pan/zoom
+  viewing. 2.5 is a safe high setting; 2.0 is defensible if storage matters.
+- **WebP: Q90 is a good sweet spot.** Q85→Q90 is a small, mostly-unnoticeable bump that buys
+  margin for fine detail (maps/text); Q90→Q95 nearly doubles size for little gain — not worth
+  it for delivery. So "will anyone notice Q90?" — essentially no, and it's the sensible stop.
+- Match by **quality target** (e.g. SSIM ≈ 0.96–0.97), not by copying Q/rate across codecs.
+- **Per material type:** these numbers are for a map. Re-run `quality_eval.sh` on
+  representative photos and (hand)written-text scans; text/line-art edges show artifacts
+  sooner, so may warrant higher quality and 4:4:4 (§4), while photos tolerate more.
+
+## 10. Possible follow-up work
+
+- Add material-specific profiles: `vips_ptiff_photo_jpeg` (4:2:0),
+  `vips_ptiff_graphics_jpeg` (Q90, `--subsample-mode off`),
+  `vips_ptiff_lossy_webp` (tuned for pass-through), and a grayscale-preserving option.
+- **Done:** `test/quality_eval.sh` (+ `test/ssim.py`) — rate/quality sweep printing
+  bpp + SSIM/PSNR vs the source. See `test/PERFORMANCE_TESTS.md` context.
+- Verify pass-through is actually triggering (source compression = jpeg/webp, matching
+  request format) — and confirm how the existing `tests:vips` derivatives were compressed,
+  since that determines whether the earlier vips-vs-jp2 result already reflected pass-through.
