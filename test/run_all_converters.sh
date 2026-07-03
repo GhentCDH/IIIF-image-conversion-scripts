@@ -61,6 +61,7 @@ else
         kakadu_htj2k_lossy.sh
         kakadu_htj2k_lossless.sh
         vips_ptiff_lossy_jpeg.sh
+        vips_ptiff_lossy_webp.sh
         vips_ptiff_lossless.sh
     )
 fi
