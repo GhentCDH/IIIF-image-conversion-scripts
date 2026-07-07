@@ -12,7 +12,6 @@ image server: **JPEG 2000** (`.jp2`), **High Throughput JPEG 2000 / HTJ2K**
 - `profiles/` — one file per conversion profile (`id` = filename). Each declares an output extension and a command.
 - `test/` — `input/` source images, `output/` results, and `run_all_converters.sh` (the batch driver).
 - `install.sh` — optional installer that symlinks the converters as `iiif-*` commands.
-- `README.md`, `iiif_image_conversion.md` — documentation and notes.
 
 ## Requirements
 
@@ -37,17 +36,18 @@ All converters share the same interface:
 - `--verbose` shows the underlying tool's warnings/progress (suppressed by default).
 - Options may appear before or after the filenames.
 
-| Script | Tool | Output | Compression |
-|--------|------|--------|-------------|
+| Script                     | Tool | Output | Compression                      |
+|----------------------------|------|--------|----------------------------------|
 | `grok_j2k_lossy.sh`        | Grok   | `.jp2` | lossy (irreversible 9-7, ~3 bpp) |
-| `grok_j2k_lossless.sh`     | Grok   | `.jp2` | lossless (reversible 5-3) |
-| `grok_htj2k_lossless.sh`   | Grok   | `.jph` | lossless HTJ2K |
-| `kakadu_j2k_lossy.sh`      | Kakadu | `.jp2` | lossy (~3 bpp) |
-| `kakadu_j2k_lossless.sh`   | Kakadu | `.jp2` | lossless |
-| `kakadu_htj2k_lossy.sh`    | Kakadu | `.jph` | lossy HTJ2K (~3 bpp) |
-| `kakadu_htj2k_lossless.sh` | Kakadu | `.jph` | lossless HTJ2K |
-| `vips_ptiff_lossy_jpeg.sh` | vips   | `.tif` | pyramidal TIFF, JPEG Q90 |
-| `vips_ptiff_lossless.sh`   | vips   | `.tif` | pyramidal TIFF, Zstandard |
+| `grok_j2k_lossless.sh`     | Grok   | `.jp2` | lossless (reversible 5-3)        |
+| `grok_htj2k_lossless.sh`   | Grok   | `.jph` | lossless HTJ2K                   |
+| `kakadu_j2k_lossy.sh`      | Kakadu | `.jp2` | lossy (~3 bpp)                   |
+| `kakadu_j2k_lossless.sh`   | Kakadu | `.jp2` | lossless                         |
+| `kakadu_htj2k_lossy.sh`    | Kakadu | `.jph` | lossy HTJ2K (~3 bpp)             |
+| `kakadu_htj2k_lossless.sh` | Kakadu | `.jph` | lossless HTJ2K                   |
+| `vips_ptiff_lossy_jpeg.sh` | vips   | `.tif` | pyramidal TIFF, JPEG Q90         |
+| `vips_ptiff_lossy_webp.sh` | vips   | `.tif` | pyramidal TIFF, WEBP Q90         |
+| `vips_ptiff_lossless.sh`   | vips   | `.tif` | pyramidal TIFF, Zstandard        |
 
 `scripts/common.sh` is a shared helper sourced by every converter (argument parsing,
 tool/extension checks, usage). It is not meant to be run directly.
@@ -131,7 +131,7 @@ Examples:
   **and** Kakadu's `--prepare` staging. Budget roughly `parallel × largest output` of free
   space, plus the uncompressed TIFF that `--prepare` creates for Kakadu.
 
-## Conversion profiles
+### Conversion profiles
 
 A **profile** is the registration layer `convert_folder.sh` uses to know *what* to run
 and *what extension* it produces (so it can name and track targets). It is a small file
@@ -161,16 +161,53 @@ command = grk_compress -i {in} -o {out} -r 8 -n 7 -c [256,256] -p RPCL -I --plt 
 `--profile` accepts a bare id (resolved against `profiles/`) or a path to any profile
 file. Built-in profiles ship for every standalone converter:
 
-| Profile id | ext |
-|------------|-----|
-| `kakadu_j2k_lossy`, `kakadu_j2k_lossless` | jp2 |
-| `kakadu_htj2k_lossy`, `kakadu_htj2k_lossless` | jph |
-| `grok_j2k_lossy`, `grok_j2k_lossless` | jp2 |
-| `grok_htj2k_lossless` | jph |
-| `vips_ptiff_lossy_jpeg`, `vips_ptiff_lossless` | tif |
+| Profile id                                                              | ext |
+|-------------------------------------------------------------------------|-----|
+| `kakadu_j2k_lossy`, `kakadu_j2k_lossless`                               | jp2 |
+| `kakadu_htj2k_lossy`, `kakadu_htj2k_lossless`                           | jph |
+| `grok_j2k_lossy`, `grok_j2k_lossless`                                   | jp2 |
+| `grok_htj2k_lossless`                                                   | jph |
+| `vips_ptiff_lossy_jpeg`, `vips_ptiff_lossy_webp`, `vips_ptiff_lossless` | tif |
 
 The Kakadu profiles include `--prepare` so they accept any input (compressed TIFF, PNG,
 JPEG, …); see the Kakadu input-formats note below.
+
+### Choosing a profile (recommended workflow)
+
+| Goal | Profile |
+|------|---------|
+| Fast dynamic serving, good quality (**default**) | `vips_ptiff_lossy_webp` (pass-through) |
+| Smallest storage at high quality, CPU to spare | `kakadu_j2k_lossy` |
+| Archival master / no generational loss | `vips_ptiff_lossless` or `*_j2k_lossless` |
+
+For serving through IIPImage ≥ 1.3, the recommended default is **pyramidal tiled TIFF with
+WebP** (`vips_ptiff_lossy_webp`) — good quality-per-byte combined with the server's
+**low-latency pass-through**: when the source codec matches the requested output (`.webp`)
+and the client asks for a native tile, iipsrv ships the stored tile **byte-for-byte, with
+no decode/re-encode**.
+
+The real effect is *where the cost lives*:
+
+- **JPEG 2000** (`kakadu_j2k_*`, `grok_j2k_*`) — every tile is decoded and re-encoded per
+  request → **CPU-bound**. Smallest files at high quality and widely interoperable, but the
+  server does real work per tile and scales with cores.
+- **Tiled TIFF + WebP** (`vips_ptiff_lossy_webp`) — tiles pass through untouched → near-zero
+  compute, so the server is **limited by storage bandwidth/latency, not CPU**. Files are
+  larger than JP2 at the same quality, but serving is far cheaper and latency is lower and
+  more predictable.
+
+So moving a compute-heavy JP2 pipeline to WebP tiled TIFF turns tile serving from a
+per-request decode into a bulk byte copy — trading some storage for much lower CPU.
+
+A few things to keep in mind:
+
+- With pass-through the **source quality is the delivered quality** — choose the WebP
+  quality per material type (≈Q80 photos; Q85–90 with 4:4:4 for maps/line-art/text; keep
+  genuinely grayscale scans single-channel).
+- Because serving is I/O-bound, favour fast/local storage and you can run **more iipsrv
+  workers than cores**.
+- **HTJ2K / `.jph` is not currently usable** via OpenJPEG-based iipsrv (region requests
+  return blank tiles) — avoid it for serving until fixed upstream.
 
 ## Helper scripts
 
@@ -288,7 +325,7 @@ pre-convert manually: `vips tiffsave input.tif uncompressed.tif --compression no
 
 ### [HTJ2K : High-Throughput JPEG2000 Encoding / Decoding Test Results](https://merovingio.c2rmf.cnrs.fr/HTJ2K/)
 
-### [iipsrv 1.3 Changelog](https://iipimage.sourceforge.io/2025/05/iipsrv-1-3)
+### [IIPImage 1.3 Changelog](https://iipimage.sourceforge.io/2025/05/iipsrv-1-3)
 
 - Low latency pass through mode: This new functionality allows encoded image tile data to be sent without the need for any encode-decode cycle when no modification of the image data is required. This provides a fast highly efficient path that allows iipsrv to function as a fully dynamic image server, yet with almost the speed and efficiency of static image tiles.
 
