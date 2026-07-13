@@ -395,7 +395,7 @@ process_manifest() {
     img_manifest="$(mktemp)"
     : > "$img_manifest"
 
-    local n_images=0
+    local n_images=0 n_copied=0 n_copy_fail=0 n_ok=0 n_fail=0
     # Create target dirs + handle copies; collect image records.
     while IFS= read -r -d '' rec; do
         action="${rec%%$'\t'*}"
@@ -411,68 +411,71 @@ process_manifest() {
             # skipped on the next run until the source changes.
             local ctmp
             ctmp="$(mktemp -p "$(dirname "$target")" ".$(basename "$target").XXXXXX")"
-            cp "$src" "$ctmp" && mv -f "$ctmp" "$target"
+            if cp "$src" "$ctmp" && mv -f "$ctmp" "$target"; then
+                n_copied=$((n_copied+1))
+            else
+                n_copy_fail=$((n_copy_fail+1)); rm -f "$ctmp"
+                log "  [FAIL COPY] $src"
+            fi
         else
             printf '%s\t%s\0' "$src" "$target" >> "$img_manifest"
             n_images=$((n_images+1))
         fi
     done < "$manifest"
 
-    if [ ! -s "$img_manifest" ]; then
-        rm -f "$img_manifest"
-        return 0
+    if [ -s "$img_manifest" ]; then
+        JOBLOG_DIR="$(mktemp -d)"
+        export PROFILE_COMMAND JOBLOG_DIR STAGE_LOCAL TMP_DIR
+        export -f convert_one
+
+        log "# Converting $n_images image(s) (parallelism: $PARALLEL) ..."
+        # Workers each print one "[OK]/[FAIL] <file>" line as they finish. Pipe the
+        # stream through a single counter so every line gets a "[done/total]" prefix
+        # in completion order — numbering in one process avoids parallel races.
+        local width=${#n_images}
+        xargs -0 -P "$PARALLEL" -I REC bash -c 'convert_one "$1"' _ REC < "$img_manifest" \
+            | { count=0; while IFS= read -r line; do
+                    count=$((count + 1))
+                    printf '  [%*d/%d] %s\n' "$width" "$count" "$n_images" "$line"
+                done; }
+
+        # Tally results from the per-job logs. The live lines already showed each
+        # outcome; here we additionally print the full log for failures (so the
+        # reason is visible) and for all jobs under --verbose.
+        local f
+        while IFS= read -r f; do
+            if grep -q '^\[FAIL\]' "$f"; then
+                n_fail=$((n_fail+1))
+                cat "$f"
+            else
+                n_ok=$((n_ok+1))
+                [ "$VERBOSE" -eq 1 ] && cat "$f"
+            fi
+        done < <(find "$JOBLOG_DIR" -type f -name '*.log' | sort)
+        log "# Conversion done: $n_ok ok, $n_fail failed."
+
+        # Optional validation of produced jp2/jph outputs.
+        if [ "$VALIDATE" -eq 1 ] && { [ "$PROFILE_EXT" = "jp2" ] || [ "$PROFILE_EXT" = "jph" ]; }; then
+            local -a vfiles=()
+            while IFS= read -r -d '' rec; do
+                target="${rec#*$'\t'}"
+                [ -s "$target" ] && vfiles+=("$target")
+            done < "$img_manifest"
+            if [ "${#vfiles[@]}" -gt 0 ]; then
+                log "# Validating ${#vfiles[@]} output(s) with validate_j2k.sh ..."
+                "$SCRIPTS_DIR/validate_j2k.sh" "${vfiles[@]}" || log "# Note: validation reported failures."
+            fi
+        fi
+        rm -rf "$JOBLOG_DIR"
     fi
 
-    JOBLOG_DIR="$(mktemp -d)"
-    export PROFILE_COMMAND JOBLOG_DIR STAGE_LOCAL TMP_DIR
-    export -f convert_one
-
-    log "# Converting $n_images image(s) (parallelism: $PARALLEL) ..."
-    # Workers each print one "[OK]/[FAIL] <file>" line as they finish. Pipe the
-    # stream through a single counter so every line gets a "[done/total]" prefix
-    # in completion order — numbering in one process avoids parallel races.
-    local width=${#n_images}
-    xargs -0 -P "$PARALLEL" -I REC bash -c 'convert_one "$1"' _ REC < "$img_manifest" \
-        | { count=0; while IFS= read -r line; do
-                count=$((count + 1))
-                printf '  [%*d/%d] %s\n' "$width" "$count" "$n_images" "$line"
-            done; }
-
-    # Tally results from the per-job logs. The live lines already showed each
-    # outcome; here we additionally print the full log for failures (so the
-    # reason is visible) and for all jobs under --verbose.
-    local f
-    local n_ok=0 n_fail=0
-    while IFS= read -r f; do
-        if grep -q '^\[FAIL\]' "$f"; then
-            n_fail=$((n_fail+1))
-            cat "$f"
-        else
-            n_ok=$((n_ok+1))
-            [ "$VERBOSE" -eq 1 ] && cat "$f"
-        fi
-    done < <(find "$JOBLOG_DIR" -type f -name '*.log' | sort)
-    log "# Conversion done: $n_ok ok, $n_fail failed."
-
-    # Optional validation of produced jp2/jph outputs.
-    if [ "$VALIDATE" -eq 1 ] && { [ "$PROFILE_EXT" = "jp2" ] || [ "$PROFILE_EXT" = "jph" ]; }; then
-        local -a vfiles=()
-        while IFS= read -r -d '' rec; do
-            target="${rec#*$'\t'}"
-            [ -s "$target" ] && vfiles+=("$target")
-        done < "$img_manifest"
-        if [ "${#vfiles[@]}" -gt 0 ]; then
-            log "# Validating ${#vfiles[@]} output(s) with validate_j2k.sh ..."
-            "$SCRIPTS_DIR/validate_j2k.sh" "${vfiles[@]}" || log "# Note: validation reported failures."
-        fi
-    fi
-
-    rm -rf "$JOBLOG_DIR"
     rm -f "$img_manifest"
+    log "# Done: $n_ok converted, $n_copied copied, $((n_fail + n_copy_fail)) error(s)."
 }
 
 simulate_manifest() {
     local manifest="$1" rec action rest src target
+    local n_img=0 n_copy=0
     log "# Simulation only — no changes will be made."
     while IFS= read -r -d '' rec; do
         action="${rec%%$'\t'*}"
@@ -480,7 +483,9 @@ simulate_manifest() {
         src="${rest%%$'\t'*}"
         target="${rest#*$'\t'}"
         printf '  %-7s %s -> %s\n' "$action" "$src" "$target"
+        if [ "$action" = "IMAGE" ]; then n_img=$((n_img+1)); else n_copy=$((n_copy+1)); fi
     done < "$manifest"
+    log "# Simulation: $n_img image(s) to convert, $n_copy file(s) to copy, 0 error(s)."
 }
 
 run_once() {
