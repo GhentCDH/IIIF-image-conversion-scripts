@@ -270,15 +270,15 @@ convert_one() {
     local work
     publish_tmp=""; local_tmp=""
     if ! publish_tmp="$(mktemp -p "$dir" --suffix=".$ext" ".${base%.*}.XXXXXX" 2>/dev/null)"; then
-        { echo "[FAIL]  $out (could not create temp in $dir)"; } >"$log_file" 2>&1
-        printf '[%-4s] %s\n' "FAIL" "$out"
+        { echo "[START] $src -> $out"; echo "[FAIL]  $out (could not create temp in $dir)"; } >"$log_file" 2>&1
+        printf '[%-4s] %s -> %s\n         | could not create temp in %s\n' "FAIL" "$src" "$out" "$dir"
         return 0
     fi
     if [ "$STAGE_LOCAL" = 1 ]; then
         if ! local_tmp="$(mktemp -p "$TMP_DIR" --suffix=".$ext" "convert_folder.XXXXXX" 2>/dev/null)"; then
             rm -f "$publish_tmp"
-            { echo "[FAIL]  $out (could not create temp in $TMP_DIR)"; } >"$log_file" 2>&1
-            printf '[%-4s] %s\n' "FAIL" "$out"
+            { echo "[START] $src -> $out"; echo "[FAIL]  $out (could not create temp in $TMP_DIR)"; } >"$log_file" 2>&1
+            printf '[%-4s] %s -> %s\n         | could not create temp in %s\n' "FAIL" "$src" "$out" "$TMP_DIR"
             return 0
         fi
         work="$local_tmp"
@@ -310,10 +310,20 @@ convert_one() {
             echo "[FAIL]  $out (exit $?)"; status=FAIL
         fi
     } >"$log_file" 2>&1
-    # Live progress line (stdout is inherited through xargs, then prefixed with a
-    # [done/total] counter by the reader in process_manifest). A single short line
-    # prints atomically, so parallel workers don't interleave mid-line.
-    printf '[%-4s] %s\n' "$status" "$out"
+    # Live progress (stdout is inherited through xargs; the reader in
+    # process_manifest prefixes the status line with a [done/total] counter and
+    # passes the indented detail lines through). On failure, or with --verbose,
+    # the job's output follows immediately so the reason is visible while the run
+    # is still going. The block is built first and written with one printf, and
+    # the detail is capped, so it stays one small write and parallel workers
+    # don't interleave.
+    local block detail=""
+    block="$(printf '[%-4s] %s -> %s' "$status" "$src" "$out")"
+    if [ "$status" = FAIL ] || [ "$VERBOSE" = 1 ]; then
+        detail="$(sed -e '1{/^\[START\]/d}' -e '$!b' -e '/^\[OK\]/d' "$log_file" | tail -n 20 | sed 's/^/         | /')"
+        [ -n "$detail" ] && block+=$'\n'"$detail"
+    fi
+    printf '%s\n' "$block"
     return 0
 }
 
@@ -425,34 +435,43 @@ process_manifest() {
 
     if [ -s "$img_manifest" ]; then
         JOBLOG_DIR="$(mktemp -d)"
-        export PROFILE_COMMAND JOBLOG_DIR STAGE_LOCAL TMP_DIR
+        export PROFILE_COMMAND JOBLOG_DIR STAGE_LOCAL TMP_DIR VERBOSE
         export -f convert_one
 
         log "# Converting $n_images image(s) (parallelism: $PARALLEL) ..."
-        # Workers each print one "[OK]/[FAIL] <file>" line as they finish. Pipe the
-        # stream through a single counter so every line gets a "[done/total]" prefix
-        # in completion order — numbering in one process avoids parallel races.
+        # Workers each print one "[OK]/[FAIL] <src> -> <target>" line as they
+        # finish, followed by indented "|" detail lines on failure (or always under
+        # --verbose). Pipe the stream through a single counter so every status line
+        # gets a "[done/total]" prefix in completion order; numbering in one
+        # process avoids parallel races.
         local width=${#n_images}
         xargs -0 -P "$PARALLEL" -I REC bash -c 'convert_one "$1"' _ REC < "$img_manifest" \
             | { count=0; while IFS= read -r line; do
-                    count=$((count + 1))
-                    printf '  [%*d/%d] %s\n' "$width" "$count" "$n_images" "$line"
+                    if [ "${line:0:1}" = "[" ]; then
+                        count=$((count + 1))
+                        printf '  [%*d/%d] %s\n' "$width" "$count" "$n_images" "$line"
+                    else
+                        printf '  %*s %s\n' "$((2 * width + 3))" "" "$line"
+                    fi
                 done; }
 
-        # Tally results from the per-job logs. The live lines already showed each
-        # outcome; here we additionally print the full log for failures (so the
-        # reason is visible) and for all jobs under --verbose.
+        # Tally results from the per-job logs. Each failure's reason was already
+        # shown live; recap just the failed sources so they're easy to find.
         local f
+        local -a failed=()
         while IFS= read -r f; do
             if grep -q '^\[FAIL\]' "$f"; then
                 n_fail=$((n_fail+1))
-                cat "$f"
+                failed+=("$(sed -n '1s/^\[START\] //p' "$f")")
             else
                 n_ok=$((n_ok+1))
-                [ "$VERBOSE" -eq 1 ] && cat "$f"
             fi
         done < <(find "$JOBLOG_DIR" -type f -name '*.log' | sort)
         log "# Conversion done: $n_ok ok, $n_fail failed."
+        if [ "$n_fail" -gt 0 ]; then
+            log "# Failed:"
+            printf '    %s\n' "${failed[@]}"
+        fi
 
         # Optional validation of produced jp2/jph outputs.
         if [ "$VALIDATE" -eq 1 ] && { [ "$PROFILE_EXT" = "jp2" ] || [ "$PROFILE_EXT" = "jph" ]; }; then
