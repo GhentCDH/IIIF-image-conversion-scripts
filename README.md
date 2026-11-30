@@ -46,7 +46,7 @@ All converters share the same interface:
 | `kakadu_htj2k_lossy.sh`    | Kakadu | `.jph` | lossy HTJ2K (~3 bpp)             |
 | `kakadu_htj2k_lossless.sh` | Kakadu | `.jph` | lossless HTJ2K                   |
 | `vips_ptiff_lossy_jpeg.sh` | vips   | `.tif` | pyramidal TIFF, JPEG Q90         |
-| `vips_ptiff_lossy_webp.sh` | vips   | `.tif` | pyramidal TIFF, WEBP Q90         |
+| `vips_ptiff_lossy_webp.sh` | vips   | `.tif` | pyramidal TIFF, WEBP Q90 (input converted to 8-bit sRGB) |
 | `vips_ptiff_lossless.sh`   | vips   | `.tif` | pyramidal TIFF, Zstandard        |
 
 `scripts/common.sh` is a shared helper sourced by every converter (argument parsing,
@@ -69,7 +69,47 @@ What it does each run:
    effects, so `--simulate` can print exactly what *would* happen).
 2. **Process**: create the mirrored output folders, copy metadata files, and convert
    images (in parallel with `--parallel`). Each conversion's output is captured to a
-   per-job log so parallel output never interleaves; a summary of OK/failed is printed.
+   per-job log so parallel output never interleaves; progress and a summary are printed
+   as described below.
+
+### Output
+
+Every finished conversion prints one status line, numbered in completion order:
+
+```
+  [   1/2363] [OK  ] <source> -> <target>  (<source size> -> <target size>, <ratio>)
+  [   2/2363] [FAIL] <source> -> <target>
+                       | <error output of the converter>
+                       | [FAIL]  <target> (exit 1)
+```
+
+- **`[OK  ]`** lines end with the source and target file sizes (binary units, like
+  `ls -lh`) and the target size as a **percentage of the source**: `100%` = same size,
+  `195.9%` = almost twice as big, `40%` = less than half.
+- **`[FAIL]`** lines are followed immediately by the converter's error output (last 20
+  lines, indented with `|`), so the reason is visible while the run is still going.
+  With `--verbose`, successful jobs show their output the same way.
+
+Example:
+
+```
+2026-11-30 11:00:00 # Converting 4 image(s) (parallelism: 2) ...
+  [1/4] [FAIL] in/broken.jpg -> out/broken.tif
+                 | VipsForeignLoad: "in/broken.jpg" is not a known file format
+                 | [FAIL]  out/broken.tif (exit 1)
+  [2/4] [OK  ] in/2020_0007_0001_0003.jpg -> out/2020_0007_0001_0003.tif  (385.1KiB -> 754.6KiB, 195.9%)
+  [3/4] [OK  ] in/2020_0007_0001_0002.jpg -> out/2020_0007_0001_0002.tif  (449.3KiB -> 824.0KiB, 183.4%)
+  [4/4] [OK  ] in/2020_0007_0001_0001.jpg -> out/2020_0007_0001_0001.tif  (514.8KiB -> 1.1MiB, 207.3%)
+2026-11-30 11:00:02 # Conversion done: 3 ok, 1 failed.
+2026-11-30 11:00:02 # Size of converted images: 1.3MiB -> 2.6MiB (196.1%)
+2026-11-30 11:00:02 # Failed:
+    in/broken.jpg -> out/broken.tif
+2026-11-30 11:00:02 # Done: 3 converted, 0 copied, 1 error(s).
+```
+
+At the end of the run the summary gives the total size of all converted images
+(source vs. target, same percentage notation) and lists the failed sources again, so
+they're easy to find after a long run.
 
 How "already converted" is decided: the profile pins the **output extension**, so the
 target name is `image.<ext>` (e.g. `page.tif` → `page.jp2`). A file is skipped when a
@@ -95,7 +135,7 @@ non-empty target exists and is newer than the source — unless `--force`.
 | `--tmp-dir <dir>` | Scratch dir for `--stage-local` and Kakadu `--prepare` staging. Default `/tmp`. |
 | `-d, --daemon` | Loop forever, re-scanning each cycle. |
 | `--sleep-time <sec>` | Seconds between daemon cycles. Default `60`. |
-| `-v, --verbose` | More logging; echo each conversion's full output. |
+| `-v, --verbose` | More logging; also show the output of successful conversions (failures are always shown). |
 | `-l, --list-profiles` | List available profiles (id, extension, command) and exit. |
 | `-h, --help` | Show help. |
 
@@ -202,8 +242,10 @@ per-request decode into a bulk byte copy — trading some storage for much lower
 A few things to keep in mind:
 
 - With pass-through the **source quality is the delivered quality** — choose the WebP
-  quality per material type (≈Q80 photos; Q85–90 with 4:4:4 for maps/line-art/text; keep
-  genuinely grayscale scans single-channel).
+  quality per material type (≈Q80 photos; Q85–90 with 4:4:4 for maps/line-art/text).
+- WebP in TIFF only supports 8-bit RGB/RGBA, so `vips_ptiff_lossy_webp` converts
+  grayscale, 16-bit and CMYK sources to 8-bit sRGB first. Grayscale scans therefore
+  become 3-channel; if single-channel output matters, use `vips_ptiff_lossy_jpeg`.
 - Because serving is I/O-bound, favour fast/local storage and you can run **more iipsrv
   workers than cores**.
 - **HTJ2K / `.jph` is not currently usable** via OpenJPEG-based iipsrv (region requests
