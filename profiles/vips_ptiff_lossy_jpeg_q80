@@ -1,0 +1,5 @@
+# Pyramidal tiled TIFF, lossy (JPEG Q80) via libvips. Colour tiles are YCbCr 4:2:0
+# (much smaller than the RGB-mode JPEG that vips writes at Q>=90); grayscale stays 1-channel.
+label   = libvips, pyramidal TIFF, lossy (JPEG Q80)
+ext     = tif
+command = vips_ptiff_lossy_jpeg_q80.sh {in} {out}

@@ -45,7 +45,8 @@ All converters share the same interface:
 | `kakadu_j2k_lossless.sh`   | Kakadu | `.jp2` | lossless                         |
 | `kakadu_htj2k_lossy.sh`    | Kakadu | `.jph` | lossy HTJ2K (~3 bpp)             |
 | `kakadu_htj2k_lossless.sh` | Kakadu | `.jph` | lossless HTJ2K                   |
-| `vips_ptiff_lossy_jpeg.sh` | vips   | `.tif` | pyramidal TIFF, JPEG Q90         |
+| `vips_ptiff_lossy_jpeg.sh` | vips   | `.tif` | pyramidal TIFF, JPEG Q90 (colour: RGB-mode JPEG, full chroma, ~3× larger) |
+| `vips_ptiff_lossy_jpeg_q80.sh` | vips | `.tif` | pyramidal TIFF, JPEG Q80 (colour: YCbCr 4:2:0) |
 | `vips_ptiff_lossy_webp.sh` | vips   | `.tif` | pyramidal TIFF, WEBP Q90 (input converted to 8-bit sRGB) |
 | `vips_ptiff_lossless.sh`   | vips   | `.tif` | pyramidal TIFF, Zstandard        |
 
@@ -208,7 +209,7 @@ file. Built-in profiles ship for every standalone converter:
 | `kakadu_htj2k_lossy`, `kakadu_htj2k_lossless`                           | jph |
 | `grok_j2k_lossy`, `grok_j2k_lossless`                                   | jp2 |
 | `grok_htj2k_lossless`                                                   | jph |
-| `vips_ptiff_lossy_jpeg`, `vips_ptiff_lossy_webp`, `vips_ptiff_lossless` | tif |
+| `vips_ptiff_lossy_jpeg`, `vips_ptiff_lossy_jpeg_q80`, `vips_ptiff_lossy_webp`, `vips_ptiff_lossless` | tif |
 
 The Kakadu profiles include `--prepare` so they accept any input (compressed TIFF, PNG,
 JPEG, …); see the Kakadu input-formats note below.
@@ -247,7 +248,8 @@ A few things to keep in mind:
 - **Lossy WebP always uses 4:2:0 chroma subsampling** (colour at half resolution); unlike
   JPEG there is no 4:4:4 mode. That is invisible on photos, but can blur or fringe thin
   coloured lines and coloured text. For maps, plans and colour-annotated documents where
-  that matters, use `vips_ptiff_lossy_jpeg`: at Q90 libvips keeps full 4:4:4 chroma (see
+  that matters, use `vips_ptiff_lossy_jpeg`: at Q90 vips writes RGB-mode JPEG with full
+  chroma, at ~3× the size of a 4:2:0 encode (see
   [QUALITY_CONSIDERATIONS.md](QUALITY_CONSIDERATIONS.md) §3–4).
 - WebP only supports 8-bit RGB/RGBA (no grayscale, 16-bit or CMYK), so
   `vips_ptiff_lossy_webp` converts every source to 8-bit sRGB first. Without that step,
