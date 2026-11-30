@@ -243,6 +243,14 @@ build_sets() {
 
 in_set()    { [[ "$1" == *" $2 "* ]]; }
 
+# ---- size formatting (also used by the workers, so exported) --------------
+# Bytes -> "12.3MiB" style (binary units, like ls -lh).
+human_size() { numfmt --to=iec-i --suffix=B --format='%.1f' "$1"; }
+# Size $2 as a percentage of size $1 (bytes), e.g. "195.9%" = almost twice as big.
+size_ratio() {
+    awk -v a="$1" -v b="$2" 'BEGIN { if (a > 0) printf "%.1f%%", b * 100 / a; else printf "n/a" }'
+}
+
 # ---- worker (runs in xargs subshell) --------------------------------------
 # Receives one tab-separated "src<TAB>target" record. Substitutes {in}/{out}
 # into the profile command and runs it, writing all output to a per-job log.
@@ -317,8 +325,15 @@ convert_one() {
     # is still going. The block is built first and written with one printf, and
     # the detail is capped, so it stays one small write and parallel workers
     # don't interleave.
-    local block detail=""
-    block="$(printf '[%-4s] %s -> %s' "$status" "$src" "$out")"
+    local block detail="" sizes="" in_bytes out_bytes
+    if [ "$status" = OK ] \
+       && in_bytes="$(stat -c %s "$src" 2>/dev/null)" \
+       && out_bytes="$(stat -c %s "$out" 2>/dev/null)"; then
+        # Raw byte counts for the end-of-run totals (not *.log, so the tally skips it).
+        printf '%s %s\n' "$in_bytes" "$out_bytes" >"$log_file.size"
+        sizes="  ($(human_size "$in_bytes") -> $(human_size "$out_bytes"), $(size_ratio "$in_bytes" "$out_bytes"))"
+    fi
+    block="$(printf '[%-4s] %s -> %s%s' "$status" "$src" "$out" "$sizes")"
     if [ "$status" = FAIL ] || [ "$VERBOSE" = 1 ]; then
         detail="$(sed -e '1{/^\[START\]/d}' -e '$!b' -e '/^\[OK\]/d' "$log_file" | tail -n 20 | sed 's/^/         | /')"
         [ -n "$detail" ] && block+=$'\n'"$detail"
@@ -436,7 +451,7 @@ process_manifest() {
     if [ -s "$img_manifest" ]; then
         JOBLOG_DIR="$(mktemp -d)"
         export PROFILE_COMMAND JOBLOG_DIR STAGE_LOCAL TMP_DIR VERBOSE
-        export -f convert_one
+        export -f convert_one human_size size_ratio
 
         log "# Converting $n_images image(s) (parallelism: $PARALLEL) ..."
         # Workers each print one "[OK]/[FAIL] <src> -> <target>" line as they
@@ -468,6 +483,14 @@ process_manifest() {
             fi
         done < <(find "$JOBLOG_DIR" -type f -name '*.log' | sort)
         log "# Conversion done: $n_ok ok, $n_fail failed."
+        # Total size of the successfully converted sources vs. their outputs.
+        local tot_in=0 tot_out=0 s_in s_out
+        while read -r s_in s_out; do
+            tot_in=$((tot_in + s_in)); tot_out=$((tot_out + s_out))
+        done < <(find "$JOBLOG_DIR" -type f -name '*.log.size' -exec cat {} +)
+        if [ "$tot_in" -gt 0 ]; then
+            log "# Size of converted images: $(human_size "$tot_in") -> $(human_size "$tot_out") ($(size_ratio "$tot_in" "$tot_out"))"
+        fi
         if [ "$n_fail" -gt 0 ]; then
             log "# Failed:"
             printf '    %s\n' "${failed[@]}"
