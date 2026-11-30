@@ -32,6 +32,8 @@ COPY_CSV=""
 SAFE_TIME=30
 MODIFIED=""
 PARALLEL=1
+LIMIT=0
+LIMIT_HIT=0
 FORCE=0
 SIMULATE=0
 VALIDATE=0
@@ -71,6 +73,9 @@ Change tracking:
 
 Processing:
   -j, --parallel <n>    Max parallel conversions. Default: $PARALLEL
+  -n, --limit <n>       Process at most <n> new/changed files (images + copies)
+                        per run (per cycle in daemon mode); the rest is picked
+                        up by a later run. 0 = no limit. Default: $LIMIT
   -S, --simulate        Scan only; print what would happen, change nothing.
   --validate            Validate produced .jp2/.jph outputs with validate_j2k.sh.
   --require <name...>   Only process a folder if it contains one of these
@@ -111,6 +116,7 @@ parse_args() {
             --safe-time)    SAFE_TIME="${2:?--safe-time needs a value}"; shift 2;;
             --modified)     MODIFIED="${2:?--modified needs a value}"; shift 2;;
             -j|--parallel)  PARALLEL="${2:?--parallel needs a value}"; shift 2;;
+            -n|--limit)     LIMIT="${2:?--limit needs a value}"; shift 2;;
             -f|--force)     FORCE=1; shift;;
             -S|--simulate)  SIMULATE=1; shift;;
             --validate)     VALIDATE=1; shift;;
@@ -348,7 +354,8 @@ declare -A REQ_CACHE=()
 
 scan_to_manifest() {
     local manifest="$1"
-    local n_img=0 n_copy=0 n_img_scope=0 n_copy_scope=0
+    local n_img=0 n_copy=0 n_img_scope=0 n_copy_scope=0 n_over=0
+    LIMIT_HIT=0
     : > "$manifest"
 
     local path rel ext dir target_rel target action src_mtime r ok
@@ -404,12 +411,24 @@ scan_to_manifest() {
             continue
         fi
 
+        # --limit: keep scanning (so the counts stay complete) but stop queueing.
+        if [ "$LIMIT" -gt 0 ] && [ $((n_img + n_copy)) -ge "$LIMIT" ]; then
+            LIMIT_HIT=1
+            n_over=$((n_over+1))
+            continue
+        fi
+
         printf '%s\t%s\t%s\0' "$action" "$path" "$target" >> "$manifest"
         if [ "$action" = "IMAGE" ]; then n_img=$((n_img+1)); else n_copy=$((n_copy+1)); fi
     done < <(find "$INPUT_DIR" -type f -print0)
 
     log "# Scope:       $n_img_scope image(s), $n_copy_scope copyable file(s)."
-    log "# New/changed: $n_img image(s), $n_copy copyable file(s)."
+    log "# New/changed: $((n_img + n_copy + n_over)) file(s)."
+    if [ "$LIMIT_HIT" -eq 1 ]; then
+        log "# Limit:       processing $n_img image(s), $n_copy copyable file(s) this run (--limit $LIMIT); $n_over left for a later run."
+    else
+        log "# To process:  $n_img image(s), $n_copy copyable file(s)."
+    fi
 }
 
 # ---- process --------------------------------------------------------------
@@ -556,6 +575,7 @@ main() {
     mkdir -p "$OUTPUT_DIR"
     OUTPUT_DIR="$(cd "$OUTPUT_DIR" && pwd)"
     PARALLEL=$(( PARALLEL < 1 ? 1 : PARALLEL ))
+    [[ "$LIMIT" =~ ^[0-9]+$ ]] || die "--limit must be a non-negative integer (got '$LIMIT')"
     SAFE_TIME=$(( SAFE_TIME < 0 ? 0 : SAFE_TIME ))
 
     # Scratch directory for --stage-local and Kakadu --prepare staging.
@@ -584,7 +604,10 @@ main() {
     while true; do
         local now; now="$(date +%s)"
         run_once
-        LAST_RUN="$now"
+        # When --limit left work behind, keep the old boundary so the next cycle
+        # still sees those files as new/changed (they are skipped by target
+        # mtime once converted, so nothing is done twice).
+        [ "$LIMIT_HIT" -eq 1 ] || LAST_RUN="$now"
         [ "$DAEMON" -eq 1 ] || break
         log "# Sleeping ${SLEEP_TIME}s ..."
         sleep "$SLEEP_TIME"

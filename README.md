@@ -128,6 +128,7 @@ non-empty target exists and is newer than the source — unless `--force`.
 | `--safe-time <sec>` | Ignore files modified within the last *n* seconds (still being written). Default `30`. |
 | `--modified <expr>` | Only consider files modified after this time (anything `date -d` accepts, e.g. `'2 days ago'`). |
 | `-j, --parallel <n>` | Max parallel conversions. Default `1`. |
+| `-n, --limit <n>` | Process at most *n* new/changed files (images + copies) per run (per cycle in daemon mode); the rest is picked up by a later run. `0` = no limit (default). Handy for a trial run on a large folder. |
 | `-S, --simulate` | Scan only; print the planned actions, change nothing. |
 | `--validate` | Validate produced `.jp2`/`.jph` outputs with `validate_j2k.sh`. |
 | `--require <name…>` | Only process a folder if it contains one of these filenames. |
