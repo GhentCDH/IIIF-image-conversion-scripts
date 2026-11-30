@@ -74,6 +74,10 @@ For neutral black-on-white document scans, the real win isn't the subsampling kn
 and removes the chroma question entirely. Pipelines often emit RGB even for gray docs;
 detect and keep those grayscale. (Bitonal/colour-annotated docs: keep RGB + 4:4:4.)
 
+This applies to **JPEG** (and JPEG 2000 / lossless TIFF) only: WebP has no grayscale mode,
+so `vips_ptiff_lossy_webp` stores gray scans as 3-channel RGB (see §6). Grayscale WebP
+compresses reasonably anyway, since the colour channels are flat.
+
 ## 6. WebP
 
 - WebP is more efficient than JPEG per unit quality; **WebP Q80–85 ≈ JPEG Q90** perceptually
@@ -81,11 +85,23 @@ detect and keep those grayscale. (Bitonal/colour-annotated docs: keep RGB + 4:4:
 - **Pass-through removes WebP's decode-speed penalty** (~30% slower to decode than JPEG):
   for tile-aligned WebP requests the tile isn't decoded at all. So WebP → smaller storage
   **and** near-static serving. This makes WebP the most interesting option to test.
-- Suggested starting point for maps/text: **WebP Q80** (or `near_lossless` to be safe).
-- Caveats: `--subsample-mode` is JPEG-specific; for WebP use higher Q / `near_lossless` /
-  `smart_subsample` to protect colour edges. Clients must request `.webp` to trigger
-  pass-through (a `.jpg` request against a WebP source re-encodes: slow + lossy). Confirm
-  the iipsrv build actually supports WebP-compressed TIFF and `CODEC_PASSTHROUGH`.
+- **Lossy WebP is always 4:2:0** — the format has no 4:4:4 lossy mode, and raising Q
+  doesn't change it. Measured on 1-px red/blue stripes (worst case): WebP lossy Q90 and
+  even **Q100** blur them to purple (mean error ≈ 90/255), JPEG Q90 4:4:4 keeps them
+  (mean error 0.2), WebP lossless is exact. On photos this is invisible; on thin coloured
+  lines and coloured text it is not.
+- So for maps, plans and colour-annotated text, prefer **JPEG Q90 4:4:4**
+  (`vips_ptiff_lossy_jpeg`) or **WebP lossless** (`--lossless`; exact but much larger on
+  photographic content). WebP lossy is the choice for photos and other smooth material.
+- WebP-in-TIFF via `vips tiffsave` only exposes `--Q` and `--lossless`. libwebp's
+  `near_lossless` and `smart_subsample` exist only in vips's standalone `webpsave`, not
+  in `tiffsave`, so the TIFF profiles can't use them. `--subsample-mode` is JPEG-only.
+- WebP only stores 8-bit RGB/RGBA: no grayscale, 16-bit or CMYK. `vips_ptiff_lossy_webp`
+  converts every source to 8-bit sRGB first (grayscale and 16-bit would fail; CMYK would
+  silently be written as RGBA with wrong colours).
+- Clients must request `.webp` to trigger pass-through (a `.jpg` request against a WebP
+  source re-encodes: slow + lossy). Confirm the iipsrv build actually supports
+  WebP-compressed TIFF and `CODEC_PASSTHROUGH`.
 
 ## 7. Lossless master vs pass-through speed (a real fork)
 

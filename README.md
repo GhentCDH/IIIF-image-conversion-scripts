@@ -243,10 +243,17 @@ per-request decode into a bulk byte copy — trading some storage for much lower
 A few things to keep in mind:
 
 - With pass-through the **source quality is the delivered quality** — choose the WebP
-  quality per material type (≈Q80 photos; Q85–90 with 4:4:4 for maps/line-art/text).
-- WebP in TIFF only supports 8-bit RGB/RGBA, so `vips_ptiff_lossy_webp` converts
-  grayscale, 16-bit and CMYK sources to 8-bit sRGB first. Grayscale scans therefore
-  become 3-channel; if single-channel output matters, use `vips_ptiff_lossy_jpeg`.
+  quality per material type (≈Q80 photos; Q85–90 for maps/line-art/text).
+- **Lossy WebP always uses 4:2:0 chroma subsampling** (colour at half resolution); unlike
+  JPEG there is no 4:4:4 mode. That is invisible on photos, but can blur or fringe thin
+  coloured lines and coloured text. For maps, plans and colour-annotated documents where
+  that matters, use `vips_ptiff_lossy_jpeg`: at Q90 libvips keeps full 4:4:4 chroma (see
+  [QUALITY_CONSIDERATIONS.md](QUALITY_CONSIDERATIONS.md) §3–4).
+- WebP only supports 8-bit RGB/RGBA (no grayscale, 16-bit or CMYK), so
+  `vips_ptiff_lossy_webp` converts every source to 8-bit sRGB first. Without that step,
+  grayscale and 16-bit sources fail, and CMYK would silently be stored as RGBA with wrong
+  colours. Grayscale scans therefore become 3-channel; if single-channel output matters,
+  use `vips_ptiff_lossy_jpeg`.
 - Because serving is I/O-bound, favour fast/local storage and you can run **more iipsrv
   workers than cores**.
 - **HTJ2K / `.jph` is not currently usable** via OpenJPEG-based iipsrv (region requests
