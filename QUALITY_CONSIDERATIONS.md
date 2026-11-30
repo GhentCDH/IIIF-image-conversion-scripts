@@ -43,29 +43,52 @@ applies to those requests — pick the source quality as the final quality you w
 
 - Under pass-through you can reasonably drop from Q90 toward **Q80–85** and accept that as
   the delivered quality (this is where the common "Q75–85 is fine" advice applies).
-- **Chroma subsampling threshold (important):** libvips' default `subsample_mode=auto`
-  keeps full-resolution chroma (4:4:4) only at **Q ≥ 90**; below that it uses 4:2:0. Since
-  a passed-through tile is shown verbatim, baked-in 4:2:0 is permanent.
-- Best move: **decouple** quality from subsampling — e.g. **Q80–85 with
-  `--subsample-mode off`** — to shrink files while keeping full chroma where it matters.
+- **The Q90 threshold in `vips tiffsave` (important):** for colour images, JPEG-in-TIFF
+  switches mode at Q90 (verified with vips 8.18, `tiffinfo`):
+  - **Q ≥ 90 → RGB-mode JPEG** (`Photometric: RGB`): R, G and B are each compressed as a
+    full-resolution channel. Full chroma, but **~3× the size** of normal JPEG.
+  - **Q < 90 → YCbCr 4:2:0** (`Photometric: YCbCr`, default 2×2 subsampling).
+  - There is **no 4:4:4 YCbCr option**: `--subsample-mode` exists only in the standalone
+    `jpegsave`, not in `tiffsave`. Grayscale sources are unaffected (one channel, no
+    chroma) and stay single-channel.
+
+  Since a passed-through tile is shown verbatim, the choice is permanent: either full
+  chroma at ~3× the size (Q ≥ 90), or 4:2:0 (Q < 90, same chroma as lossy WebP, §6).
+- **Re-encoding JPEG sources: match the source quality.** Measured on 12 Insight Out
+  images (all JPEG Q80; colour ones already 4:2:0), size relative to the source and
+  luminance fidelity vs the source:
+
+  | Profile | Size vs source | SSIM | PSNR |
+  |---|---|---|---|
+  | `vips_ptiff_lossy_jpeg_q80` | 141–152% | 0.9997–0.9999 | 59–66 dB |
+  | `vips_ptiff_lossy_webp` (Q90) | 161–207% | 0.983–0.992 | 43–45 dB |
+  | `vips_ptiff_lossy_jpeg` (Q90), grayscale | 197–211% | ≈0.999 | 54–57 dB |
+  | `vips_ptiff_lossy_jpeg` (Q90), colour | 581–605% | ≈0.999 | 54–55 dB |
+
+  Re-encoding at the source's own quality (same quantisation tables, same 8×8 grid) is
+  nearly idempotent, so Q80 is both the smallest and the most faithful here; Q90 spends
+  bits preserving the source's compression artifacts (and, for colour, RGB mode triples
+  that). Check a source's quality with `identify -format '%Q' file.jpg`. This is specific
+  to JPEG sources — for TIFF masters, compare WebP and JPEG on the material itself.
 
 ## 4. Chroma subsampling by material type
 
 4:2:0 discards colour resolution (keeps luma); invisible on smooth content, but causes
 colour fringing on sharp colour edges.
 
-| Material | 4:2:0 acceptable? | Setting |
+| Material | 4:2:0 acceptable? | Profile (pyramidal TIFF) |
 |---|---|---|
-| Photographs / natural images / paintings | Yes — negligible, saves ~15–25% | subsample **on** (4:2:0) |
-| Maps, plans, line art, coloured text/labels | No — fringing on thin lines/text | subsample **off** (4:4:4) |
-| Scanned text (RGB, any colour/ink/stamps) | No — fringing at edges | subsample **off** (4:4:4) |
+| Photographs / natural images / paintings | Yes — negligible | 4:2:0: `vips_ptiff_lossy_jpeg_q80` or `vips_ptiff_lossy_webp` |
+| Maps, plans, line art, coloured text/labels | No — fringing on thin lines/text | full chroma: `vips_ptiff_lossy_jpeg` (Q90, RGB mode) or WebP lossless |
+| Scanned text (RGB, any colour/ink/stamps) | No — fringing at edges | full chroma, as above |
 | Scanned text that is truly grayscale | Irrelevant (no chroma) | see §5 |
 
-Two coherent policies:
-- **One safe default:** `--subsample-mode off` for everything. Never degrades; only cost
-  is larger photo files. Good bias for reusable/pass-through masters if storage isn't tight.
-- **Per-type:** a photo profile (4:2:0) + a graphics/text/map profile (4:4:4), routed by
-  material type. Saves storage on photos at the cost of classification.
+With `vips tiffsave` there is no "Q80 at 4:4:4" (§3), so full chroma costs roughly 3×
+the size of a 4:2:0 encode. Two coherent policies:
+- **One safe default:** full chroma for everything (`vips_ptiff_lossy_jpeg`, Q90). Never
+  degrades colour edges; the cost is ~3× larger colour files.
+- **Per-type:** a 4:2:0 profile for photos + a full-chroma profile for graphics/text/maps,
+  routed by material type. Saves a lot of storage on photos at the cost of classification.
 
 ## 5. Grayscale text scans: the bigger lever
 
@@ -95,7 +118,7 @@ compresses reasonably anyway, since the colour channels are flat.
   photographic content). WebP lossy is the choice for photos and other smooth material.
 - WebP-in-TIFF via `vips tiffsave` only exposes `--Q` and `--lossless`. libwebp's
   `near_lossless` and `smart_subsample` exist only in vips's standalone `webpsave`, not
-  in `tiffsave`, so the TIFF profiles can't use them. `--subsample-mode` is JPEG-only.
+  in `tiffsave`, so the TIFF profiles can't use them (likewise `--subsample-mode`, §3).
 - WebP only stores 8-bit RGB/RGBA: no grayscale, 16-bit or CMYK. `vips_ptiff_lossy_webp`
   converts every source to 8-bit sRGB first (grayscale and 16-bit would fail; CMYK would
   silently be written as RGBA with wrong colours).
@@ -200,9 +223,9 @@ if a newer Grok/OpenJPEG fixes the irreversible quantization. The `grok_j2k_loss
 
 ## 10. Possible follow-up work
 
-- Add material-specific profiles: `vips_ptiff_photo_jpeg` (4:2:0),
-  `vips_ptiff_graphics_jpeg` (Q90, `--subsample-mode off`),
-  `vips_ptiff_lossy_webp` (tuned for pass-through), and a grayscale-preserving option.
+- Add material-specific profiles. **Done:** `vips_ptiff_lossy_jpeg_q80` (4:2:0 for colour,
+  grayscale stays 1-channel); `vips_ptiff_lossy_jpeg` (Q90, RGB mode) already gives full
+  chroma for graphics (§3). Still open: `vips_ptiff_lossy_webp` tuned for pass-through.
 - **Done:** `test/quality_eval.sh` (+ `test/ssim.py`) — rate/quality sweep printing
   bpp + SSIM/PSNR vs the source. See `test/PERFORMANCE_TESTS.md` context.
 - Verify pass-through is actually triggering (source compression = jpeg/webp, matching
